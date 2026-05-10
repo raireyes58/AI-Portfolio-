@@ -1,0 +1,327 @@
+
+Hybrid Movie Recommendation System
+
+Combines:
+  • Collaborative Filtering  – SVD matrix factorisation (user-item ratings)
+  • Content-Based Filtering  – TF-IDF on genre/tag features
+  • Hybrid Fusion           – weighted score blending
+
+No external dataset download required: everything is generated inline.
+
+Author: Rai Reyes
+"""
+
+import numpy as np
+import pandas as pd
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+from sklearn.decomposition import TruncatedSVD
+from sklearn.preprocessing import MinMaxScaler
+from typing import List, Tuple
+import warnings
+warnings.filterwarnings("ignore")
+
+
+# Synthetic Catalogue & Ratings 
+
+MOVIES = [
+    # (id, title, genres, tags)
+    (1,  "Galactic Odyssey",        "sci-fi action",          "space adventure heroic epic"),
+    (2,  "The Silent Equation",     "thriller mystery",       "detective puzzle suspense cerebral"),
+    (3,  "Ember Falls",             "drama romance",          "emotional journey heartbreak healing"),
+    (4,  "Neon Samurai",            "action anime",           "martial arts cyberpunk honor revenge"),
+    (5,  "Laughing Stock",          "comedy",                 "workplace humor slapstick witty"),
+    (6,  "Void Protocol",           "sci-fi thriller",        "AI conspiracy hacker dystopia"),
+    (7,  "Crimson Summit",          "action drama",           "mountain survival grit determination"),
+    (8,  "The Forgotten Archive",   "mystery documentary",    "historical unsolved secrets"),
+    (9,  "Parallel Hearts",         "romance sci-fi",         "time travel love loss paradox"),
+    (10, "Ironclad Laughter",       "comedy action",          "buddy cop slapstick chase"),
+    (11, "Beneath the Algorithm",   "sci-fi drama",           "AI ethics future society philosophy"),
+    (12, "Whispering Pines",        "thriller horror",        "isolation cabin paranoia supernatural"),
+    (13, "Solar Drift",             "sci-fi adventure",       "space colony survival frontier"),
+    (14, "The Copper Detective",    "mystery thriller",       "noir detective 1940s hardboiled"),
+    (15, "Second Sunrise",          "drama",                  "redemption family reconciliation hope"),
+    (16, "Quantum Heist",           "action sci-fi",          "heist team hacker gadgets slick"),
+    (17, "Velvet Underground",      "drama music",            "musician biopic passion underground"),
+    (18, "Synthetic Love",          "romance drama",          "robot human emotion identity"),
+    (19, "Fortress of Laughs",      "comedy",                 "medieval parody silly absurd"),
+    (20, "Dark Signal",             "thriller sci-fi",        "signal alien contact paranoia"),
+]
+
+# Simulated user ratings (user_id, movie_id, rating 1-5)
+RAW_RATINGS = [
+    # User 1 – loves sci-fi
+    (1,1,5),(1,6,5),(1,11,4),(1,13,5),(1,9,4),(1,16,4),(1,20,3),(1,4,3),
+    # User 2 – mystery/thriller fan
+    (2,2,5),(2,8,5),(2,14,5),(2,12,4),(2,6,3),(2,20,4),(2,7,3),
+    # User 3 – romance & drama
+    (3,3,5),(3,9,4),(3,15,5),(3,17,4),(3,18,5),(3,11,3),
+    # User 4 – comedy lover
+    (4,5,5),(4,10,5),(4,19,5),(4,7,3),(4,15,3),
+    # User 5 – mixed action/sci-fi
+    (5,1,4),(5,4,5),(5,7,5),(5,16,5),(5,10,4),(5,6,3),(5,13,4),
+    # User 6 – drama & documentary
+    (6,3,4),(6,8,4),(6,15,5),(6,17,5),(6,18,4),(6,11,4),
+    # User 7 – similar to user 1
+    (7,1,5),(7,6,4),(7,13,5),(7,20,4),(7,9,5),(7,11,3),(7,16,4),
+    # User 8 – thriller & mystery
+    (8,2,4),(8,12,5),(8,14,4),(8,6,4),(8,20,5),(8,8,3),
+    # User 9 – comedy & action
+    (9,5,4),(9,10,5),(9,4,4),(9,7,4),(9,16,3),(9,19,5),
+    # User 10 – eclectic
+    (10,1,3),(10,3,4),(10,5,3),(10,9,5),(10,11,4),(10,17,4),(10,18,5),
+]
+
+
+def build_dataframes():
+    movies_df = pd.DataFrame(MOVIES, columns=["movie_id","title","genres","tags"])
+    movies_df["content"] = movies_df["genres"] + " " + movies_df["tags"]
+
+    ratings_df = pd.DataFrame(RAW_RATINGS, columns=["user_id","movie_id","rating"])
+    return movies_df, ratings_df
+
+
+# Content-Based Filtering
+
+class ContentBasedFilter:
+    """TF-IDF over genre + tag text, cosine similarity retrieval."""
+
+    def __init__(self, movies_df: pd.DataFrame):
+        self.movies_df = movies_df.copy()
+        tfidf = TfidfVectorizer(ngram_range=(1, 2), min_df=1)
+        self.tfidf_matrix = tfidf.fit_transform(movies_df["content"])
+        self.sim_matrix   = cosine_similarity(self.tfidf_matrix)
+        self._id_to_idx   = {mid: i for i, mid in enumerate(movies_df["movie_id"])}
+
+    def similar_to(self, movie_id: int, top_n: int = 5) -> pd.DataFrame:
+        idx  = self._id_to_idx[movie_id]
+        sims = list(enumerate(self.sim_matrix[idx]))
+        sims = sorted(sims, key=lambda x: -x[1])
+        # Exclude self
+        results = [(i, s) for i, s in sims if i != idx][:top_n]
+        indices, scores = zip(*results)
+        df = self.movies_df.iloc[list(indices)][["movie_id","title","genres"]].copy()
+        df["cb_score"] = scores
+        return df.reset_index(drop=True)
+
+    def score_for_user(self, liked_ids: List[int], candidate_ids: List[int]) -> dict:
+        """Average content similarity between candidate movies and a user's liked set."""
+        liked_indices     = [self._id_to_idx[i] for i in liked_ids if i in self._id_to_idx]
+        candidate_indices = [self._id_to_idx[i] for i in candidate_ids if i in self._id_to_idx]
+        scores = {}
+        for ci, cid in zip(candidate_indices, candidate_ids):
+            sim = self.sim_matrix[ci][liked_indices].mean() if liked_indices else 0.0
+            scores[cid] = float(sim)
+        return scores
+
+
+# Collaborative Filtering (SVD) 
+
+class CollaborativeFilter:
+    """
+    Matrix factorisation via TruncatedSVD.
+    Reconstructs the full user-item matrix and uses it for predictions.
+    """
+
+    def __init__(self, ratings_df: pd.DataFrame, n_components: int = 8):
+        self.ratings_df  = ratings_df
+        self.n_components = n_components
+
+        self.utility = ratings_df.pivot_table(
+            index="user_id", columns="movie_id", values="rating", fill_value=0
+        )
+        self.users  = self.utility.index.tolist()
+        self.movies = self.utility.columns.tolist()
+
+        svd = TruncatedSVD(n_components=n_components, random_state=42)
+        U   = svd.fit_transform(self.utility.values)
+        Vt  = svd.components_
+
+        self.reconstructed = pd.DataFrame(
+            np.dot(U, Vt),
+            index=self.utility.index,
+            columns=self.utility.columns,
+        )
+
+    def unseen_scores(self, user_id: int) -> pd.Series:
+        """Return predicted ratings for movies the user hasn't rated yet."""
+        rated = self.ratings_df[self.ratings_df["user_id"] == user_id]["movie_id"].tolist()
+        if user_id not in self.reconstructed.index:
+            return pd.Series(dtype=float)
+        scores = self.reconstructed.loc[user_id].drop(labels=rated, errors="ignore")
+        return scores.sort_values(ascending=False)
+
+    def similar_users(self, user_id: int, top_n: int = 3) -> List[int]:
+        """Find users with the most similar taste profile."""
+        if user_id not in self.utility.index:
+            return []
+        vec   = self.utility.loc[user_id].values.reshape(1, -1)
+        sims  = cosine_similarity(vec, self.utility.values)[0]
+        order = np.argsort(-sims)
+        return [self.users[i] for i in order if self.users[i] != user_id][:top_n]
+
+
+# Hybrid Recommender 
+
+class HybridRecommender:
+    """
+    Blends collaborative and content-based scores with configurable weights.
+    """
+
+    def __init__(
+        self,
+        movies_df: pd.DataFrame,
+        ratings_df: pd.DataFrame,
+        cf_weight: float = 0.6,
+        cb_weight: float = 0.4,
+    ):
+        self.movies_df = movies_df
+        self.cf = CollaborativeFilter(ratings_df)
+        self.cb = ContentBasedFilter(movies_df)
+        self.cf_weight = cf_weight
+        self.cb_weight = cb_weight
+        self._scaler   = MinMaxScaler()
+
+    def recommend(self, user_id: int, top_n: int = 5) -> pd.DataFrame:
+        # Collaborative scores 
+        cf_series = self.cf.unseen_scores(user_id)
+        if cf_series.empty:
+            print(f"  [warn] User {user_id} not in training data; using content-only mode.")
+            cf_scores = {}
+        else:
+            cf_scores = cf_series.to_dict()
+
+        candidates = list(cf_scores.keys()) if cf_scores else \
+                     self.movies_df["movie_id"].tolist()
+
+        # Content scores (based on what user already rated highly)
+        rated = self.cf.ratings_df[
+            (self.cf.ratings_df["user_id"] == user_id) &
+            (self.cf.ratings_df["rating"] >= 4)
+        ]["movie_id"].tolist()
+
+        cb_scores = self.cb.score_for_user(rated, candidates)
+
+        # Normalize & blend 
+        all_ids = list(set(list(cf_scores.keys()) + list(cb_scores.keys())))
+        rows = []
+        for mid in all_ids:
+            rows.append({
+                "movie_id": mid,
+                "cf_raw":   cf_scores.get(mid, 0.0),
+                "cb_raw":   cb_scores.get(mid, 0.0),
+            })
+        score_df = pd.DataFrame(rows)
+
+        # Min-max normalise each signal independently
+        for col in ["cf_raw", "cb_raw"]:
+            mn, mx = score_df[col].min(), score_df[col].max()
+            score_df[col] = (score_df[col] - mn) / (mx - mn + 1e-9)
+
+        score_df["hybrid_score"] = (
+            self.cf_weight * score_df["cf_raw"] +
+            self.cb_weight * score_df["cb_raw"]
+        )
+
+        score_df = score_df.sort_values("hybrid_score", ascending=False).head(top_n)
+        result   = score_df.merge(
+            self.movies_df[["movie_id","title","genres"]], on="movie_id"
+        )
+        result = result[["movie_id","title","genres","cf_raw","cb_raw","hybrid_score"]]
+        result.columns = ["ID","Title","Genres","CF Score","CB Score","Hybrid Score"]
+        return result.reset_index(drop=True)
+
+    def explain(self, user_id: int, movie_id: int) -> str:
+        similar_users = self.cf.similar_users(user_id)
+        rated = self.cf.ratings_df[
+            (self.cf.ratings_df["user_id"] == user_id) &
+            (self.cf.ratings_df["rating"] >= 4)
+        ]["movie_id"].tolist()
+        liked_titles = self.movies_df[
+            self.movies_df["movie_id"].isin(rated)
+        ]["title"].tolist()[:3]
+
+        target = self.movies_df[self.movies_df["movie_id"] == movie_id].iloc[0]
+        lines = [
+            f"  Why '{target['title']}' was recommended to User {user_id}:",
+            f"  • Similar users (#{similar_users}) also enjoyed it",
+            f"  • User liked: {', '.join(liked_titles)}",
+            f"  • Content match on genre/tags: '{target['genres']}'",
+        ]
+        return "\n".join(lines)
+
+
+# Evaluation (RMSE on held-out ratings) 
+
+def evaluate_cf(cf: CollaborativeFilter, ratings_df: pd.DataFrame):
+    """Simple RMSE on a random 20 % hold-out."""
+    rng      = np.random.default_rng(0)
+    test_idx = rng.choice(len(ratings_df), size=int(0.2 * len(ratings_df)), replace=False)
+    test_df  = ratings_df.iloc[test_idx]
+
+    errors = []
+    for _, row in test_df.iterrows():
+        uid, mid, actual = int(row["user_id"]), int(row["movie_id"]), row["rating"]
+        if uid in cf.reconstructed.index and mid in cf.reconstructed.columns:
+            predicted = cf.reconstructed.loc[uid, mid]
+            errors.append((actual - predicted) ** 2)
+
+    rmse = np.sqrt(np.mean(errors)) if errors else float("nan")
+    print(f"\n  📐 Collaborative Filtering RMSE (held-out): {rmse:.4f}")
+
+
+# Main
+
+def main():
+    print("🎬 Hybrid Movie Recommendation System")
+    print("─" * 50)
+
+    movies_df, ratings_df = build_dataframes()
+    print(f"\n  Catalogue : {len(movies_df)} movies")
+    print(f"  Ratings   : {len(ratings_df)} interactions  |  "
+          f"{ratings_df['user_id'].nunique()} users")
+
+    # Build recommender
+    rec = HybridRecommender(movies_df, ratings_df, cf_weight=0.6, cb_weight=0.4)
+
+    # Evaluate CF component
+    evaluate_cf(rec.cf, ratings_df)
+
+    # Content-based similarity demo
+    print("\n" + "=" * 55)
+    print("  CONTENT-BASED: Movies similar to 'Galactic Odyssey'")
+    print("=" * 55)
+    similar = rec.cb.similar_to(movie_id=1, top_n=5)
+    print(similar[["title","genres","cb_score"]].to_string(index=False))
+
+    # Hybrid recommendations for each demo user
+    demo_users = [1, 2, 3, 4]
+    for uid in demo_users:
+        print(f"\n{'=' * 55}")
+        print(f"  TOP-5 RECOMMENDATIONS FOR USER {uid}")
+        print(f"{'=' * 55}")
+        recs = rec.recommend(user_id=uid, top_n=5)
+        print(recs.to_string(index=False))
+
+        if not recs.empty:
+            top_movie_id = int(recs.iloc[0]["ID"])
+            print(f"\n  📌 Explanation for top pick:")
+            print(rec.explain(uid, top_movie_id))
+
+    # Cold-start demo (brand new user who just told us 2 genres they like)
+    print(f"\n{'=' * 55}")
+    print("  COLD-START: New user likes 'sci-fi' and 'thriller'")
+    print(f"{'=' * 55}")
+    cb = ContentBasedFilter(movies_df)
+    query_ids = movies_df[movies_df["genres"].str.contains("sci-fi|thriller")]["movie_id"].tolist()
+    all_ids   = movies_df["movie_id"].tolist()
+    scores    = cb.score_for_user(query_ids[:2], all_ids)
+    top_ids   = sorted(scores, key=lambda x: -scores[x])[:5]
+    top_movies = movies_df[movies_df["movie_id"].isin(top_ids)][["title","genres"]]
+    print(top_movies.to_string(index=False))
+
+    print("\n✅ Recommendation engine complete.")
+
+
+if __name__ == "__main__":
+    main()
