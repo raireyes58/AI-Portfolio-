@@ -1,0 +1,396 @@
+AI-Powered Adaptive Course Builder
+
+Given a learning goal and skill level, this system:
+  1. Parses the goal with NLP keyword extraction (TF-IDF)
+  2. Retrieves the most relevant modules from a knowledge base
+  3. Clusters modules into logical learning phases (KMeans)
+  4. Generates a sequenced, adaptive syllabus
+  5. Estimates completion time & difficulty progression
+
+No external API or dataset download required.
+
+Author: Rai Reyes
+"""
+
+import numpy as np
+import pandas as pd
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+from sklearn.cluster import KMeans
+from sklearn.preprocessing import MinMaxScaler
+from typing import List, Dict, Optional
+import textwrap
+import warnings
+warnings.filterwarnings("ignore")
+
+
+# Knowledge Base (Module Catalogue) 
+
+MODULES = [
+    # id, title, description, prerequisites, difficulty(1-5), duration_hrs, domain
+    (1,  "Python Basics",
+         "Variables loops functions and basic data structures in Python",
+         [], 1, 4, "programming"),
+    (2,  "Python OOP",
+         "Classes objects inheritance encapsulation polymorphism design patterns",
+         [1], 2, 5, "programming"),
+    (3,  "NumPy & Data Arrays",
+         "Numerical computing array operations broadcasting linear algebra with NumPy",
+         [1], 2, 3, "data"),
+    (4,  "Pandas DataFrames",
+         "Data wrangling cleaning transformation groupby merging with Pandas",
+         [3], 2, 4, "data"),
+    (5,  "Data Visualisation",
+         "Charts graphs plots seaborn matplotlib storytelling with data",
+         [4], 2, 3, "data"),
+    (6,  "Probability & Statistics",
+         "Distributions hypothesis testing Bayes theorem statistical inference",
+         [], 3, 5, "math"),
+    (7,  "Linear Algebra for ML",
+         "Vectors matrices eigenvalues SVD PCA dimensionality reduction",
+         [6], 3, 4, "math"),
+    (8,  "Calculus & Optimisation",
+         "Derivatives gradients chain rule gradient descent optimisation loss functions",
+         [6], 3, 4, "math"),
+    (9,  "Supervised Learning",
+         "Regression classification decision trees random forest cross validation",
+         [4,6], 3, 6, "ml"),
+    (10, "Unsupervised Learning",
+         "Clustering KMeans DBSCAN dimensionality reduction autoencoders",
+         [7,9], 3, 5, "ml"),
+    (11, "Model Evaluation",
+         "Metrics ROC AUC precision recall F1 confusion matrix bias variance",
+         [9], 2, 3, "ml"),
+    (12, "Feature Engineering",
+         "Feature selection extraction encoding scaling imputation pipeline",
+         [4,9], 3, 4, "ml"),
+    (13, "Deep Learning Fundamentals",
+         "Neural networks backpropagation activation functions layers PyTorch TensorFlow",
+         [8,9], 4, 8, "dl"),
+    (14, "Convolutional Neural Networks",
+         "Image recognition CNN architecture ResNet transfer learning computer vision",
+         [13], 4, 7, "dl"),
+    (15, "Recurrent Networks & LSTM",
+         "Sequence modelling time series RNN LSTM GRU vanishing gradient",
+         [13], 4, 7, "dl"),
+    (16, "Transformers & Attention",
+         "Attention mechanism BERT GPT transformer architecture self-attention NLP",
+         [15], 5, 9, "dl"),
+    (17, "Natural Language Processing",
+         "Tokenisation embeddings word2vec sentiment analysis text classification NLP",
+         [13], 4, 6, "nlp"),
+    (18, "Large Language Models",
+         "Prompting fine-tuning RLHF LLM deployment RAG retrieval augmented generation",
+         [16,17], 5, 8, "nlp"),
+    (19, "Reinforcement Learning",
+         "Markov decision process Q-learning policy gradient reward shaping OpenAI Gym",
+         [8,13], 5, 8, "rl"),
+    (20, "MLOps & Model Deployment",
+         "Docker CI/CD model serving FastAPI monitoring drift detection MLflow",
+         [9], 3, 5, "ops"),
+    (21, "Data Engineering",
+         "ETL pipelines Spark SQL databases Airflow workflow orchestration",
+         [4], 3, 6, "ops"),
+    (22, "AI Ethics & Bias",
+         "Fairness accountability transparency bias detection explainability responsible AI",
+         [9], 2, 3, "ethics"),
+    (23, "Computer Vision",
+         "Object detection segmentation YOLO OpenCV image processing augmentation",
+         [14], 4, 6, "dl"),
+    (24, "Generative AI & GANs",
+         "Generative adversarial networks diffusion models image synthesis stable diffusion",
+         [14], 5, 7, "dl"),
+    (25, "Cybersecurity & AI",
+         "Intrusion detection anomaly detection adversarial attacks model robustness",
+         [9,11], 4, 5, "security"),
+]
+
+DOMAIN_LABELS = {
+    "programming": "🐍 Programming",
+    "data":        "📊 Data Science",
+    "math":        "🔢 Mathematics",
+    "ml":          "🤖 Machine Learning",
+    "dl":          "🧠 Deep Learning",
+    "nlp":         "💬 NLP",
+    "rl":          "🎮 Reinforcement Learning",
+    "ops":         "⚙️  MLOps",
+    "ethics":      "⚖️  Ethics",
+    "security":    "🔒 Security",
+}
+
+
+def build_module_df() -> pd.DataFrame:
+    cols = ["id","title","description","prerequisites","difficulty","duration_hrs","domain"]
+    return pd.DataFrame(MODULES, columns=cols)
+
+
+#  Goal Parser & Relevance Retrieval
+
+class GoalParser:
+    """
+    Uses TF-IDF to find the most relevant modules for a natural-language goal.
+    """
+
+    def __init__(self, modules_df: pd.DataFrame):
+        self.modules_df = modules_df
+        self.vectorizer = TfidfVectorizer(
+            ngram_range=(1, 2),
+            stop_words="english",
+            min_df=1,
+        )
+        self.tfidf_matrix = self.vectorizer.fit_transform(modules_df["description"])
+
+    def retrieve(self, goal: str, top_n: int = 12) -> pd.DataFrame:
+        goal_vec = self.vectorizer.transform([goal])
+        sims     = cosine_similarity(goal_vec, self.tfidf_matrix)[0]
+        ranked   = np.argsort(-sims)[:top_n]
+        df       = self.modules_df.iloc[ranked].copy()
+        df["relevance"] = sims[ranked]
+        return df[df["relevance"] > 0.0].reset_index(drop=True)
+
+
+#  Prerequisite Graph Resolver 
+
+def resolve_prerequisites(selected_ids: List[int], all_modules: pd.DataFrame) -> List[int]:
+    """
+    Topological expansion: add any missing prerequisites recursively.
+    Returns a valid ordering that respects dependency graph.
+    """
+    id_map = {row["id"]: row for _, row in all_modules.iterrows()}
+    visited, order = set(), []
+
+    def dfs(mid):
+        if mid in visited:
+            return
+        visited.add(mid)
+        for prereq in id_map[mid]["prerequisites"]:
+            dfs(prereq)
+        order.append(mid)
+
+    for mid in selected_ids:
+        dfs(mid)
+
+    return order
+
+
+# Phase Clustering
+
+def cluster_into_phases(modules_df: pd.DataFrame, n_phases: int = 4) -> pd.DataFrame:
+    """
+    Use KMeans on (difficulty, relevance, domain_encoded) to group modules
+    into learning phases.
+    """
+    df = modules_df.copy()
+
+    domain_codes = {d: i for i, d in enumerate(df["domain"].unique())}
+    df["domain_code"] = df["domain"].map(domain_codes)
+
+    scaler   = MinMaxScaler()
+    features = scaler.fit_transform(df[["difficulty","relevance","domain_code"]])
+
+    k       = min(n_phases, len(df))
+    kmeans  = KMeans(n_clusters=k, random_state=42, n_init=10)
+    df["cluster"] = kmeans.fit_predict(features)
+
+    # Re-order clusters by average difficulty so Phase 1 = easiest
+    avg_diff = df.groupby("cluster")["difficulty"].mean().sort_values()
+    mapping  = {old: new for new, old in enumerate(avg_diff.index)}
+    df["phase"] = df["cluster"].map(mapping) + 1
+
+    return df
+
+
+#Syllabus Builder 
+
+class AdaptiveSyllabusBuilder:
+    """
+    Assembles a sequenced course syllabus from a learning goal and skill level.
+    """
+
+    SKILL_FILTERS = {
+        "beginner":     lambda d: d <= 2,
+        "intermediate": lambda d: d <= 4,
+        "advanced":     lambda d: True,
+    }
+
+    def __init__(self, modules_df: pd.DataFrame):
+        self.modules_df = modules_df
+        self.parser     = GoalParser(modules_df)
+
+    def build(
+        self,
+        goal: str,
+        skill_level: str = "intermediate",
+        max_hours: Optional[int] = None,
+        n_phases: int = 4,
+    ) -> Dict:
+        # ── Retrieve relevant modules ───────────────────────────────────
+        candidates = self.parser.retrieve(goal, top_n=15)
+
+        # ── Filter by skill level ───────────────────────────────────────
+        diff_filter = self.SKILL_FILTERS.get(skill_level, lambda d: True)
+        candidates  = candidates[candidates["difficulty"].apply(diff_filter)]
+
+        if candidates.empty:
+            return {"error": "No matching modules found. Try a different goal or skill level."}
+
+        # ── Resolve prerequisites ───────────────────────────────────────
+        selected_ids = candidates["id"].tolist()
+        ordered_ids  = resolve_prerequisites(selected_ids, self.modules_df)
+
+        ordered_df = self.modules_df[
+            self.modules_df["id"].isin(ordered_ids)
+        ].copy()
+
+        # Merge relevance scores (prereqs not in candidates get score 0)
+        rel_map = dict(zip(candidates["id"], candidates["relevance"]))
+        ordered_df["relevance"] = ordered_df["id"].map(rel_map).fillna(0.0)
+
+        # ── Hour budget ─────────────────────────────────────────────────
+        if max_hours:
+            cumulative  = 0
+            keep_ids    = []
+            for _, row in ordered_df.iterrows():
+                if cumulative + row["duration_hrs"] <= max_hours:
+                    keep_ids.append(row["id"])
+                    cumulative += row["duration_hrs"]
+            ordered_df = ordered_df[ordered_df["id"].isin(keep_ids)]
+
+        # ── Cluster into phases ─────────────────────────────────────────
+        phased = cluster_into_phases(ordered_df, n_phases=n_phases)
+        phased = phased.sort_values(["phase","difficulty","id"])
+
+        # ── Summary stats ───────────────────────────────────────────────
+        total_hours = int(phased["duration_hrs"].sum())
+        weeks_est   = max(1, round(total_hours / 10))   # 10 hrs/week assumption
+
+        return {
+            "goal":        goal,
+            "skill_level": skill_level,
+            "total_hours": total_hours,
+            "weeks_est":   weeks_est,
+            "n_modules":   len(phased),
+            "syllabus":    phased,
+        }
+
+
+#  Pretty Printer
+
+def print_syllabus(result: Dict):
+    if "error" in result:
+        print(f"  ❌ {result['error']}")
+        return
+
+    print(f"\n{'═' * 62}")
+    print(f"  🎓 ADAPTIVE COURSE SYLLABUS")
+    print(f"{'═' * 62}")
+    print(f"  Goal        : {result['goal']}")
+    print(f"  Skill Level : {result['skill_level'].capitalize()}")
+    print(f"  Modules     : {result['n_modules']}")
+    print(f"  Total Hours : {result['total_hours']} hrs  (~{result['weeks_est']} weeks @ 10 hrs/wk)")
+
+    syllabus = result["syllabus"]
+    for phase_num in sorted(syllabus["phase"].unique()):
+        phase_df = syllabus[syllabus["phase"] == phase_num]
+        phase_hrs = int(phase_df["duration_hrs"].sum())
+        avg_diff  = phase_df["difficulty"].mean()
+        diff_bar  = "★" * round(avg_diff) + "☆" * (5 - round(avg_diff))
+
+        print(f"\n  ── Phase {phase_num}: {_phase_label(phase_num)}  "
+              f"[{phase_hrs} hrs | Difficulty: {diff_bar}]")
+
+        for _, row in phase_df.iterrows():
+            domain_lbl = DOMAIN_LABELS.get(row["domain"], row["domain"])
+            prereq_str = (
+                "  (no prerequisites)"
+                if not row["prerequisites"]
+                else f"  after: {_module_names(row['prerequisites'], syllabus)}"
+            )
+            print(f"\n    {row['id']:>2}. {row['title']}")
+            print(f"        {domain_lbl}  |  {row['duration_hrs']} hrs  |  "
+                  f"Difficulty {row['difficulty']}/5")
+            desc_lines = textwrap.wrap(row["description"], width=54)
+            for i, line in enumerate(desc_lines[:2]):
+                print(f"        {'📌' if i == 0 else '  '} {line}")
+            if row["prerequisites"]:
+                print(f"        🔗{prereq_str}")
+
+    print(f"\n{'═' * 62}")
+    print("  📅 Recommended Weekly Schedule:")
+    hrs_per_week = 10
+    for phase_num in sorted(syllabus["phase"].unique()):
+        ph = syllabus[syllabus["phase"] == phase_num]
+        wks = max(1, round(ph["duration_hrs"].sum() / hrs_per_week))
+        print(f"     Phase {phase_num}: {wks} week(s)")
+    print(f"{'═' * 62}\n")
+
+
+def _phase_label(n: int) -> str:
+    labels = {1: "Foundations", 2: "Core Skills", 3: "Advanced Topics", 4: "Specialisation"}
+    return labels.get(n, f"Phase {n}")
+
+
+def _module_names(ids: List[int], df: pd.DataFrame) -> str:
+    names = df[df["id"].isin(ids)]["title"].tolist()
+    return ", ".join(names) if names else str(ids)
+
+
+# Learning Path Comparison 
+
+def compare_paths(builder: AdaptiveSyllabusBuilder, goal: str):
+    """Show how the curriculum adapts to different skill levels."""
+    print(f"\n{'─' * 62}")
+    print(f"  📊 SKILL-LEVEL COMPARISON for: '{goal}'")
+    print(f"{'─' * 62}")
+    print(f"  {'Level':<15} {'Modules':>7} {'Hours':>7} {'Weeks':>7}")
+    print(f"  {'─'*13} {'─'*7} {'─'*7} {'─'*7}")
+    for level in ["beginner", "intermediate", "advanced"]:
+        r = builder.build(goal, skill_level=level, n_phases=3)
+        if "error" not in r:
+            print(f"  {level.capitalize():<15} {r['n_modules']:>7} "
+                  f"{r['total_hours']:>7} {r['weeks_est']:>7}")
+    print()
+
+
+# Main
+
+def main():
+    print("📚 AI-Powered Adaptive Course Builder")
+    print("─" * 50)
+
+    modules_df = build_module_df()
+    builder    = AdaptiveSyllabusBuilder(modules_df)
+
+    #Demo 1: Beginner wants to learn NLP 
+    result = builder.build(
+        goal        = "I want to build NLP models and work with large language models",
+        skill_level = "beginner",
+        max_hours   = 60,
+        n_phases    = 4,
+    )
+    print_syllabus(result)
+
+    #Demo 2: Intermediate wants Computer Vision 
+    result = builder.build(
+        goal        = "Learn computer vision and image recognition with deep learning",
+        skill_level = "intermediate",
+        n_phases    = 3,
+    )
+    print_syllabus(result)
+
+    #Demo 3: Advanced – Reinforcement Learning 
+    result = builder.build(
+        goal        = "Master reinforcement learning and generative AI",
+        skill_level = "advanced",
+        n_phases    = 3,
+    )
+    print_syllabus(result)
+
+    # Skill-level comparison 
+    compare_paths(builder, "Build and deploy machine learning models")
+
+    print("✅ Course Builder complete.")
+
+
+if __name__ == "__main__":
+    main()
