@@ -1,0 +1,328 @@
+""
+AI-Powered Network Intrusion Detection System (NIDS)
+=====================================================
+Uses machine learning to classify network traffic as
+normal or malicious (DoS, Probe, R2L, U2R attacks).
+
+Dataset: Simulated NSL-KDD-style features
+Author: Rai Reyes
+"""
+
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
+from sklearn.preprocessing import LabelEncoder, StandardScaler
+from sklearn.model_selection import train_test_split, cross_val_score
+from sklearn.metrics import (classification_report, confusion_matrix,
+                             roc_auc_score, f1_score)
+from sklearn.pipeline import Pipeline
+import warnings
+warnings.filterwarnings("ignore")
+
+
+# DatasetGenerator
+
+def generate_network_traffic(n_samples: int = 5000, random_state: int = 42) -> pd.DataFrame:
+    """
+    Generate synthetic network traffic records that mimic NSL-KDD features.
+    Labels: normal, dos, probe, r2l, u2r
+    """
+    rng = np.random.default_rng(random_state)
+
+    attack_types = ["normal", "dos", "probe", "r2l", "u2r"]
+    weights      = [0.55, 0.25, 0.10, 0.07, 0.03]   # realistic class imbalance
+
+    labels = rng.choice(attack_types, size=n_samples, p=weights)
+
+    records = []
+    for label in labels:
+        base = _traffic_profile(label, rng)
+        records.append(base)
+
+    df = pd.DataFrame(records)
+    df["label"] = labels
+    return df
+
+
+def _traffic_profile(label: str, rng) -> dict:
+    """Return feature values that statistically match each attack type."""
+    profiles = {
+        "normal": dict(
+            duration=rng.integers(0, 300),
+            src_bytes=rng.integers(100, 50_000),
+            dst_bytes=rng.integers(100, 50_000),
+            land=0,
+            wrong_fragment=rng.integers(0, 2),
+            urgent=0,
+            hot=rng.integers(0, 5),
+            num_failed_logins=rng.integers(0, 1),
+            logged_in=1,
+            num_compromised=0,
+            count=rng.integers(1, 100),
+            srv_count=rng.integers(1, 100),
+            serror_rate=round(rng.uniform(0, 0.05), 3),
+            rerror_rate=round(rng.uniform(0, 0.05), 3),
+            same_srv_rate=round(rng.uniform(0.7, 1.0), 3),
+            diff_srv_rate=round(rng.uniform(0.0, 0.1), 3),
+        ),
+        "dos": dict(
+            duration=0,
+            src_bytes=rng.integers(0, 1000),
+            dst_bytes=0,
+            land=rng.integers(0, 2),
+            wrong_fragment=rng.integers(0, 3),
+            urgent=rng.integers(0, 2),
+            hot=0,
+            num_failed_logins=0,
+            logged_in=0,
+            num_compromised=0,
+            count=rng.integers(200, 512),
+            srv_count=rng.integers(200, 512),
+            serror_rate=round(rng.uniform(0.8, 1.0), 3),
+            rerror_rate=round(rng.uniform(0.0, 0.2), 3),
+            same_srv_rate=round(rng.uniform(0.8, 1.0), 3),
+            diff_srv_rate=round(rng.uniform(0.0, 0.1), 3),
+        ),
+        "probe": dict(
+            duration=rng.integers(0, 10),
+            src_bytes=rng.integers(0, 500),
+            dst_bytes=rng.integers(0, 500),
+            land=0,
+            wrong_fragment=0,
+            urgent=0,
+            hot=rng.integers(0, 3),
+            num_failed_logins=0,
+            logged_in=0,
+            num_compromised=0,
+            count=rng.integers(150, 512),
+            srv_count=rng.integers(1, 50),
+            serror_rate=round(rng.uniform(0.0, 0.6), 3),
+            rerror_rate=round(rng.uniform(0.3, 0.9), 3),
+            same_srv_rate=round(rng.uniform(0.0, 0.3), 3),
+            diff_srv_rate=round(rng.uniform(0.5, 1.0), 3),
+        ),
+        "r2l": dict(
+            duration=rng.integers(0, 600),
+            src_bytes=rng.integers(500, 10_000),
+            dst_bytes=rng.integers(100, 5_000),
+            land=0,
+            wrong_fragment=0,
+            urgent=0,
+            hot=rng.integers(0, 10),
+            num_failed_logins=rng.integers(1, 5),
+            logged_in=rng.integers(0, 2),
+            num_compromised=rng.integers(0, 5),
+            count=rng.integers(1, 50),
+            srv_count=rng.integers(1, 50),
+            serror_rate=round(rng.uniform(0.0, 0.3), 3),
+            rerror_rate=round(rng.uniform(0.0, 0.3), 3),
+            same_srv_rate=round(rng.uniform(0.5, 1.0), 3),
+            diff_srv_rate=round(rng.uniform(0.0, 0.2), 3),
+        ),
+        "u2r": dict(
+            duration=rng.integers(0, 100),
+            src_bytes=rng.integers(100, 2_000),
+            dst_bytes=rng.integers(100, 2_000),
+            land=0,
+            wrong_fragment=0,
+            urgent=0,
+            hot=rng.integers(5, 30),
+            num_failed_logins=rng.integers(0, 3),
+            logged_in=1,
+            num_compromised=rng.integers(1, 10),
+            count=rng.integers(1, 20),
+            srv_count=rng.integers(1, 20),
+            serror_rate=round(rng.uniform(0.0, 0.2), 3),
+            rerror_rate=round(rng.uniform(0.0, 0.2), 3),
+            same_srv_rate=round(rng.uniform(0.3, 0.8), 3),
+            diff_srv_rate=round(rng.uniform(0.1, 0.5), 3),
+        ),
+    }
+    return profiles[label]
+
+
+# Preprocessing
+
+def preprocess(df: pd.DataFrame):
+    """Encode labels and return X, y arrays."""
+    le = LabelEncoder()
+    y = le.fit_transform(df["label"])
+    X = df.drop(columns=["label"]).values.astype(float)
+    return X, y, le
+
+
+# Model Training
+
+def build_ensemble():
+    """Random Forest + Gradient Boosting stacked in a Pipeline."""
+    rf = RandomForestClassifier(
+        n_estimators=200,
+        max_depth=15,
+        min_samples_split=4,
+        class_weight="balanced",
+        n_jobs=-1,
+        random_state=42,
+    )
+    return Pipeline([
+        ("scaler", StandardScaler()),
+        ("clf", rf),
+    ])
+
+
+# Evaluation Helper
+
+def evaluate(model, X_test, y_test, label_encoder):
+    y_pred = model.predict(X_test)
+    y_prob = model.predict_proba(X_test)
+
+    print("\n" + "=" * 60)
+    print("  INTRUSION DETECTION — MODEL EVALUATION REPORT")
+    print("=" * 60)
+
+    print("\n📊 Classification Report:")
+    print(classification_report(
+        y_test, y_pred,
+        target_names=label_encoder.classes_
+    ))
+
+    macro_f1 = f1_score(y_test, y_pred, average="macro")
+    roc_auc  = roc_auc_score(y_test, y_prob, multi_class="ovr", average="macro")
+    print(f"  Macro F1-Score : {macro_f1:.4f}")
+    print(f"  ROC-AUC (OvR) : {roc_auc:.4f}")
+
+    print("\n🗂️  Confusion Matrix (rows=actual, cols=predicted):")
+    cm = confusion_matrix(y_test, y_pred)
+    cm_df = pd.DataFrame(
+        cm,
+        index=label_encoder.classes_,
+        columns=label_encoder.classes_
+    )
+    print(cm_df.to_string())
+
+    return {"macro_f1": macro_f1, "roc_auc": roc_auc}
+
+
+def feature_importance_report(model, feature_names):
+    clf = model.named_steps["clf"]
+    importances = clf.feature_importances_
+    ranked = sorted(zip(feature_names, importances), key=lambda x: -x[1])
+
+    print("\n🔍 Top-10 Most Important Features:")
+    for rank, (feat, score) in enumerate(ranked[:10], 1):
+        bar = "█" * int(score * 200)
+        print(f"  {rank:2}. {feat:<25} {score:.4f}  {bar}")
+
+
+# Threat Classifier (Inference) 
+
+class ThreatClassifier:
+    """
+    Thin inference wrapper around the trained pipeline.
+    In production, swap `predict_single` for a live packet-feature extractor.
+    """
+    SEVERITY = {"normal": 0, "probe": 1, "r2l": 2, "dos": 3, "u2r": 4}
+    ADVICE = {
+        "normal": "✅ No action required.",
+        "dos":    "🚨 Block source IP immediately. Alert SOC team.",
+        "probe":  "⚠️  Monitor closely. Consider rate-limiting.",
+        "r2l":    "🔐 Force re-authentication. Audit remote access logs.",
+        "u2r":    "💀 CRITICAL — Privilege escalation detected. Isolate host.",
+    }
+
+    def __init__(self, pipeline, label_encoder):
+        self.pipeline = pipeline
+        self.le = label_encoder
+
+    def predict_single(self, features: dict) -> dict:
+        feature_order = [
+            "duration", "src_bytes", "dst_bytes", "land", "wrong_fragment",
+            "urgent", "hot", "num_failed_logins", "logged_in",
+            "num_compromised", "count", "srv_count", "serror_rate",
+            "rerror_rate", "same_srv_rate", "diff_srv_rate",
+        ]
+        x = np.array([[features[f] for f in feature_order]], dtype=float)
+        label_idx  = self.pipeline.predict(x)[0]
+        label      = self.le.inverse_transform([label_idx])[0]
+        probs      = self.pipeline.predict_proba(x)[0]
+        confidence = float(probs.max())
+
+        return {
+            "label":      label,
+            "severity":   self.SEVERITY[label],
+            "confidence": round(confidence, 4),
+            "advice":     self.ADVICE[label],
+        }
+
+
+# Main
+
+def main():
+    print("🔒 AI-Powered Network Intrusion Detection System")
+    print("─" * 55)
+
+    # Generate data
+    print("\n[1/4] Generating synthetic network traffic …")
+    df = generate_network_traffic(n_samples=6000)
+    print(f"      Records : {len(df):,}")
+    print(f"      Classes : {df['label'].value_counts().to_dict()}")
+
+    # Preprocess
+    print("\n[2/4] Preprocessing …")
+    X, y, le = preprocess(df)
+    feature_names = df.drop(columns=["label"]).columns.tolist()
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, random_state=42, stratify=y
+    )
+
+    # Train
+    print("\n[3/4] Training Random Forest ensemble …")
+    model = build_ensemble()
+    model.fit(X_train, y_train)
+    cv_scores = cross_val_score(model, X_train, y_train, cv=5, scoring="f1_macro")
+    print(f"      5-Fold CV Macro F1: {cv_scores.mean():.4f} ± {cv_scores.std():.4f}")
+
+    # Evaluate
+    print("\n[4/4] Evaluating on held-out test set …")
+    evaluate(model, X_test, y_test, le)
+    feature_importance_report(model, feature_names)
+
+    # Demo inference
+    print("\n" + "=" * 60)
+    print("  LIVE THREAT CLASSIFICATION DEMO")
+    print("=" * 60)
+    classifier = ThreatClassifier(model, le)
+
+    demo_packets = [
+        {"name": "Normal HTTPS session",
+         "features": dict(duration=120, src_bytes=15000, dst_bytes=22000, land=0,
+                          wrong_fragment=0, urgent=0, hot=1, num_failed_logins=0,
+                          logged_in=1, num_compromised=0, count=10, srv_count=10,
+                          serror_rate=0.0, rerror_rate=0.0, same_srv_rate=0.95,
+                          diff_srv_rate=0.05)},
+        {"name": "SYN Flood (DoS attempt)",
+         "features": dict(duration=0, src_bytes=200, dst_bytes=0, land=0,
+                          wrong_fragment=1, urgent=1, hot=0, num_failed_logins=0,
+                          logged_in=0, num_compromised=0, count=511, srv_count=511,
+                          serror_rate=0.99, rerror_rate=0.01, same_srv_rate=0.99,
+                          diff_srv_rate=0.01)},
+        {"name": "Port Scan (Probe)",
+         "features": dict(duration=1, src_bytes=50, dst_bytes=0, land=0,
+                          wrong_fragment=0, urgent=0, hot=0, num_failed_logins=0,
+                          logged_in=0, num_compromised=0, count=300, srv_count=5,
+                          serror_rate=0.2, rerror_rate=0.75, same_srv_rate=0.05,
+                          diff_srv_rate=0.95)},
+    ]
+
+    for pkt in demo_packets:
+        result = classifier.predict_single(pkt["features"])
+        print(f"\n  Packet : {pkt['name']}")
+        print(f"  Label  : {result['label'].upper():<8}  "
+              f"Confidence: {result['confidence']:.2%}  "
+              f"Severity: {result['severity']}/4")
+        print(f"  Action : {result['advice']}")
+
+    print("\n✅ Done. Model ready for integration with live packet capture (e.g. Scapy).")
+
+
+if __name__ == "__main__":
+    main()
